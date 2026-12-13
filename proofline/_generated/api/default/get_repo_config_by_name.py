@@ -45,6 +45,21 @@ def _parse_response(
 
         return response_200
 
+    if response.status_code == 400:
+        response_400 = Problem.from_dict(response.json())
+
+        return response_400
+
+    if response.status_code == 404:
+        response_404 = Problem.from_dict(response.json())
+
+        return response_404
+
+    if response.status_code == 503:
+        response_503 = Problem.from_dict(response.json())
+
+        return response_503
+
     response_default = Problem.from_dict(response.json())
 
     return response_default
@@ -70,15 +85,17 @@ def sync_detailed(
 ) -> Response[Configuration | Problem]:
     """Get a repository's configuration by name
 
-     Selects one repository by `OWNER/NAME` within the organization and the caller's repository grant. An
-    unknown, ambiguous or unreadable name returns `not_found`. The configuration document, `explain`
-    option and revision validator are the same as for the repository ID read.
+     Selects one repository by its full repository path, including any subgroups, within the organization
+    and the caller's repository grant. The token's creator needs read access to the repository on its
+    provider. An unknown, ambiguous or unreadable path returns `not_found`. The configuration document,
+    `explain` option and revision validator are the same as for the repository ID read.
 
     Args:
         org_id (UUID):
         explain (bool | Unset): Also return the source of each effective value. Default: False.
-        repository (str): Full repository name, `OWNER/NAME`. This selects a repository within the
-            caller's grant.
+        repository (str): Full repository path, including any subgroups (for example,
+            `group/subgroup/project`).
+             The repository must be within the caller's grant.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -110,15 +127,17 @@ def sync(
 ) -> Configuration | Problem | None:
     """Get a repository's configuration by name
 
-     Selects one repository by `OWNER/NAME` within the organization and the caller's repository grant. An
-    unknown, ambiguous or unreadable name returns `not_found`. The configuration document, `explain`
-    option and revision validator are the same as for the repository ID read.
+     Selects one repository by its full repository path, including any subgroups, within the organization
+    and the caller's repository grant. The token's creator needs read access to the repository on its
+    provider. An unknown, ambiguous or unreadable path returns `not_found`. The configuration document,
+    `explain` option and revision validator are the same as for the repository ID read.
 
     Args:
         org_id (UUID):
         explain (bool | Unset): Also return the source of each effective value. Default: False.
-        repository (str): Full repository name, `OWNER/NAME`. This selects a repository within the
-            caller's grant.
+        repository (str): Full repository path, including any subgroups (for example,
+            `group/subgroup/project`).
+             The repository must be within the caller's grant.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -145,15 +164,17 @@ async def asyncio_detailed(
 ) -> Response[Configuration | Problem]:
     """Get a repository's configuration by name
 
-     Selects one repository by `OWNER/NAME` within the organization and the caller's repository grant. An
-    unknown, ambiguous or unreadable name returns `not_found`. The configuration document, `explain`
-    option and revision validator are the same as for the repository ID read.
+     Selects one repository by its full repository path, including any subgroups, within the organization
+    and the caller's repository grant. The token's creator needs read access to the repository on its
+    provider. An unknown, ambiguous or unreadable path returns `not_found`. The configuration document,
+    `explain` option and revision validator are the same as for the repository ID read.
 
     Args:
         org_id (UUID):
         explain (bool | Unset): Also return the source of each effective value. Default: False.
-        repository (str): Full repository name, `OWNER/NAME`. This selects a repository within the
-            caller's grant.
+        repository (str): Full repository path, including any subgroups (for example,
+            `group/subgroup/project`).
+             The repository must be within the caller's grant.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -183,15 +204,17 @@ async def asyncio(
 ) -> Configuration | Problem | None:
     """Get a repository's configuration by name
 
-     Selects one repository by `OWNER/NAME` within the organization and the caller's repository grant. An
-    unknown, ambiguous or unreadable name returns `not_found`. The configuration document, `explain`
-    option and revision validator are the same as for the repository ID read.
+     Selects one repository by its full repository path, including any subgroups, within the organization
+    and the caller's repository grant. The token's creator needs read access to the repository on its
+    provider. An unknown, ambiguous or unreadable path returns `not_found`. The configuration document,
+    `explain` option and revision validator are the same as for the repository ID read.
 
     Args:
         org_id (UUID):
         explain (bool | Unset): Also return the source of each effective value. Default: False.
-        repository (str): Full repository name, `OWNER/NAME`. This selects a repository within the
-            caller's grant.
+        repository (str): Full repository path, including any subgroups (for example,
+            `group/subgroup/project`).
+             The repository must be within the caller's grant.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

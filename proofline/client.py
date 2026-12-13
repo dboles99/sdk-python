@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from string import hexdigits
 from time import sleep
 from types import TracebackType
@@ -30,11 +34,13 @@ from ._generated.api.default import (
     list_pull_request_reviews,
     list_repositories,
     list_reviews,
+    put_organization_secret,
     request_commit_review,
     request_file_review,
     request_patch_review,
     request_review,
     rerun_review,
+    set_organization_secret,
     start_agent_session,
     stop_review,
     upload_coverage_reports,
@@ -67,8 +73,10 @@ from ._generated.models.review_routing_view_type_2 import ReviewRoutingViewType2
 from ._generated.models.review_summary import ReviewSummary
 from ._generated.models.run_now_request import RunNowRequest
 from ._generated.models.run_now_response import RunNowResponse
+from ._generated.models.secret_value import SecretValue
 from ._generated.models.start_session import StartSession
 from ._generated.models.stop_response import StopResponse
+from ._generated.models.stored_secret import StoredSecret
 from ._generated.types import UNSET, Response, Unset
 from ._mcp import AsyncMcpClient, McpClient
 from ._transport import ProoflineError
@@ -109,7 +117,9 @@ class ReviewFilters(TypedDict, total=False):
     author: str | None
     cursor: str | None
     environment: UUID | None
+    exclude_status: str | None
     findings: str | None
+    include_filters: bool | None
     kind: str | None
     limit: int | None
     query: str | None
@@ -190,9 +200,132 @@ def _pagination_limit(resource: str = "Review") -> ProoflineError:
     )
 
 
+_SECRET_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}", re.ASCII)
+_SECRET_ROUTE = "/v2/orgs/{}/secrets/{}"
+_LEGACY_SECRET_ROUTE = "/api/v2/organizations/{}/secrets/{}"
+
+
+@dataclass(frozen=True)
+class _SecretWrite:
+    """One checked secret write; repr shows only its path."""
+
+    path: str
+    content: bytes = field(repr=False)
+    value: SecretStr = field(repr=False)
+
+
+def _secret_write(
+    route: str, organization_id: UUID, name: str, value: str | SecretStr
+) -> _SecretWrite:
+    # No local here holds the plain value, so a traceback that captures
+    # locals shows at most the object the caller passed.
+    if not isinstance(organization_id, UUID):
+        raise ValueError("The organization ID must be a UUID.")
+    if not isinstance(name, str) or not _SECRET_NAME.fullmatch(name):
+        raise ValueError(
+            "A secret name is an ASCII letter, then up to 63 ASCII letters, digits, _ or -."
+        )
+    if not isinstance(value, SecretStr):
+        if not isinstance(value, str):
+            raise ValueError("The secret value must be a str or SecretStr.")
+        value = SecretStr(value)
+    size = -1
+    try:
+        size = len(value.get_secret_value().encode("utf-8"))
+    except UnicodeEncodeError:
+        # The encoding error holds the value, so it must not become the
+        # context of the error raised below.
+        pass
+    if size < 0:
+        raise ValueError("The secret value must be text that UTF-8 can encode.")
+    if not 1 <= size <= 32_768:
+        raise ValueError("The secret value must be 1 to 32,768 bytes in UTF-8.")
+    return _SecretWrite(
+        route.format(quote(str(organization_id), safe=""), name),
+        json.dumps({"value": value.get_secret_value()}).encode("ascii"),
+        value,
+    )
+
+
+def _stored_secret(response: httpx2.Response, name: str) -> StoredSecret:
+    # Only the name the write was sent under confirms that write.
+    try:
+        body = response.json()
+    except (ValueError, UnicodeError):
+        raise _transport.invalid_response() from None
+    if response.status_code != 200 or not isinstance(body, dict) or body.get("name") != name:
+        raise _transport.invalid_response()
+    return StoredSecret.from_dict(body)
+
+
+def _sent_value(body: object) -> SecretStr | None:
+    # The legacy methods duck-type body through to_dict() and leave every check
+    # to the server, so a value that cannot be read as text is not redacted
+    # rather than refused here.
+    try:
+        to_dict = getattr(body, "to_dict")
+        value = to_dict().get("value")
+    except Exception:
+        return None
+    return SecretStr(value) if isinstance(value, str) else None
+
+
+def _legacy_stored(response: Response[Any]) -> StoredSecret:
+    # The generated check: any 200 is the result.
+    if not (response.status_code == 200):
+        raise _transport.invalid_response()
+    return cast(StoredSecret, response.parsed)
+
+
 def _export_page_limit(max_pages: int) -> None:
     if isinstance(max_pages, bool) or not isinstance(max_pages, int) or not 1 <= max_pages <= 1_000:
         raise ValueError("Export pagination requires max_pages 1..1000.")
+
+
+# RFC3339 only: a calendar date, a time, and an explicit offset. ISO week dates
+# (2026-W50-4T00:00:00Z) and other ISO 8601 forms are not accepted here.
+RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})")
+NAIVE_INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?")
+
+
+FRACTION = re.compile(r"\.(\d+)")
+
+
+def _export_instant(value: str, name: str) -> tuple[datetime, int]:
+    if not isinstance(value, str) or not (
+        RFC3339.fullmatch(value) or NAIVE_INSTANT.fullmatch(value)
+    ):
+        raise ValueError(f"Export {name} must be an RFC3339 timestamp.")
+    if NAIVE_INSTANT.fullmatch(value):
+        raise ValueError(f"Export {name} must include a timezone.")
+    # datetime keeps microseconds only; carry the digits past the sixth as
+    # nanoseconds so ordering stays exact for sub-microsecond timestamps, and
+    # hand the parser a fraction it can represent.
+    fraction = FRACTION.search(value)
+    digits = fraction.group(1) if fraction else ""
+    extra = int(digits[6:9].ljust(3, "0")) if len(digits) > 6 else 0
+    parsable = value
+    if fraction is not None and len(digits) > 6:
+        parsable = f"{value[: fraction.start()]}.{digits[:6]}{value[fraction.end() :]}"
+    try:
+        instant = datetime.fromisoformat(parsable.replace("z", "Z").replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"Export {name} must be an RFC3339 timestamp.") from None
+    return instant, extra
+
+
+def _export_window(from_time: str, to_time: str) -> None:
+    start, start_nanos = _export_instant(from_time, "from")
+    end, end_nanos = _export_instant(to_time, "to")
+    if end < start or (end == start and end_nanos <= start_nanos):
+        raise ValueError("Export windows must end after they start.")
+    if start_nanos or end_nanos:
+        # A timestamp finer than a microsecond is compared by the API, which
+        # keeps nanosecond precision; the span check here would be off by the
+        # truncated fraction, so leave the length of the window to the service.
+        return
+    if end - start > timedelta(days=31):
+        raise ValueError("Export windows cover at most 31 days.")
 
 
 def _export_next_cursor(page: ExportPage, seen: set[str]) -> str | None:
@@ -291,6 +424,7 @@ class ProoflineClient(Operations):
             raise ValueError("Unknown export dataset.")
         if format not in ("csv", "ndjson"):
             raise ValueError("Export format must be csv or ndjson.")
+        _export_window(from_time, to_time)
         params = {"from": from_time, "to": to_time, "format": format}
         if cursor is not None:
             params["cursor"] = cursor
@@ -540,6 +674,74 @@ class ProoflineClient(Operations):
             params["cursor"] = cursor
         raise _pagination_limit()
 
+    def store_organization_secret(
+        self, organization_id: UUID, name: str, value: str | SecretStr
+    ) -> StoredSecret:
+        """Store a write-only organization secret without letting its value escape.
+
+        The value is checked before any request and sent once, without retries.
+        Problem text that echoes it, as sent or JSON-escaped, carries
+        "[redacted]" instead, and a raised ProoflineError holds no chained
+        exception and no HTTP-layer frame that could keep the request body.
+        Pass a SecretStr to keep the value masked in your own frames as well.
+        """
+        return self._store_secret(_SECRET_ROUTE, organization_id, name, value)
+
+    def set_organization_secret(
+        self, org_id: UUID, name: str, *, body: SecretValue
+    ) -> StoredSecret:
+        """Store a secret as the generated method did; problems redact the value."""
+        return self._legacy_secret(set_organization_secret.sync_detailed, org_id, name, body)
+
+    def put_organization_secret(
+        self, org_id: UUID, name: str, *, body: SecretValue
+    ) -> StoredSecret:
+        """Store a secret as the generated method did; problems redact the value."""
+        return self._legacy_secret(put_organization_secret.sync_detailed, org_id, name, body)
+
+    def _legacy_secret(
+        self,
+        operation: Callable[..., Response[Any]],
+        org_id: UUID,
+        name: str,
+        body: SecretValue,
+    ) -> StoredSecret:
+        # The request, checks and results stay those of the generated method;
+        # only problem text and the raised error change.
+        failure: ProoflineError | None = None
+        with _transport.redacting(_sent_value(body)):
+            try:
+                with _transport.operation_errors():
+                    return _legacy_stored(
+                        operation(client=self._api, org_id=org_id, name=name, body=body)
+                    )
+            except ProoflineError as error:
+                failure = error
+        raise _transport.detached(failure)
+
+    def _store_secret(
+        self, route: str, organization_id: UUID, name: str, value: str | SecretStr
+    ) -> StoredSecret:
+        write = _secret_write(route, organization_id, name, value)
+        failure: ProoflineError | None = None
+        with _transport.redacting(write.value):
+            try:
+                return _stored_secret(
+                    self._http.put(
+                        write.path,
+                        content=write.content,
+                        headers={"Content-Type": "application/json"},
+                    ),
+                    name,
+                )
+            except ProoflineError as error:
+                failure = error
+            except httpx2.HTTPError as error:
+                failure = _transport.network_error(error)
+            except Exception:
+                failure = _transport.invalid_response()
+        raise _transport.detached(failure)
+
     def wait_for_review(
         self,
         organization_id: UUID,
@@ -663,6 +865,7 @@ class AsyncProoflineClient(AsyncOperations):
             raise ValueError("Unknown export dataset.")
         if format not in ("csv", "ndjson"):
             raise ValueError("Export format must be csv or ndjson.")
+        _export_window(from_time, to_time)
         params = {"from": from_time, "to": to_time, "format": format}
         if cursor is not None:
             params["cursor"] = cursor
@@ -936,6 +1139,78 @@ class AsyncProoflineClient(AsyncOperations):
                 return
             params["cursor"] = cursor
         raise _pagination_limit()
+
+    async def store_organization_secret(
+        self, organization_id: UUID, name: str, value: str | SecretStr
+    ) -> StoredSecret:
+        """Store a write-only organization secret without letting its value escape.
+
+        The value is checked before any request and sent once, without retries.
+        Problem text that echoes it, as sent or JSON-escaped, carries
+        "[redacted]" instead, and a raised ProoflineError holds no chained
+        exception and no HTTP-layer frame that could keep the request body.
+        Pass a SecretStr to keep the value masked in your own frames as well.
+        """
+        return await self._store_secret(_SECRET_ROUTE, organization_id, name, value)
+
+    async def set_organization_secret(
+        self, org_id: UUID, name: str, *, body: SecretValue
+    ) -> StoredSecret:
+        """Store a secret as the generated method did; problems redact the value."""
+        return await self._legacy_secret(
+            set_organization_secret.asyncio_detailed, org_id, name, body
+        )
+
+    async def put_organization_secret(
+        self, org_id: UUID, name: str, *, body: SecretValue
+    ) -> StoredSecret:
+        """Store a secret as the generated method did; problems redact the value."""
+        return await self._legacy_secret(
+            put_organization_secret.asyncio_detailed, org_id, name, body
+        )
+
+    async def _legacy_secret(
+        self,
+        operation: Callable[..., Awaitable[Response[Any]]],
+        org_id: UUID,
+        name: str,
+        body: SecretValue,
+    ) -> StoredSecret:
+        # The request, checks and results stay those of the generated method;
+        # only problem text and the raised error change.
+        failure: ProoflineError | None = None
+        with _transport.redacting(_sent_value(body)):
+            try:
+                with _transport.operation_errors():
+                    return _legacy_stored(
+                        await operation(client=self._api, org_id=org_id, name=name, body=body)
+                    )
+            except ProoflineError as error:
+                failure = error
+        raise _transport.detached(failure)
+
+    async def _store_secret(
+        self, route: str, organization_id: UUID, name: str, value: str | SecretStr
+    ) -> StoredSecret:
+        write = _secret_write(route, organization_id, name, value)
+        failure: ProoflineError | None = None
+        with _transport.redacting(write.value):
+            try:
+                return _stored_secret(
+                    await self._http.put(
+                        write.path,
+                        content=write.content,
+                        headers={"Content-Type": "application/json"},
+                    ),
+                    name,
+                )
+            except ProoflineError as error:
+                failure = error
+            except httpx2.HTTPError as error:
+                failure = _transport.network_error(error)
+            except Exception:
+                failure = _transport.invalid_response()
+        raise _transport.detached(failure)
 
     async def wait_for_review(
         self,

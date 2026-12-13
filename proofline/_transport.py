@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
 import os
 import re
@@ -19,7 +20,14 @@ from urllib.parse import urlsplit
 import anyio
 import httpx2
 from anyio import sleep as async_sleep
-from pydantic import BaseModel, SecretStr, ValidationError
+from pydantic import (
+    BaseModel,
+    SecretStr,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
 from ._generated.models import (
     RefusedEnvironment,
@@ -39,7 +47,7 @@ from ._generated.types import Unset
 from ._sync_http import IO_DEADLINE
 from ._sync_http import Transport as SyncHTTPTransport
 
-VERSION = "11.11.0"
+VERSION = "12.15.0"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 WEEKDAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 FULL_WEEKDAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
@@ -81,6 +89,24 @@ class LockOwner(BaseModel):
 class ConfigurationViolation(BaseModel):
     key: str
     reason: str
+    line: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _optional_line(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        line = value.get("line")
+        if line is None or (type(line) is int and line >= 0):
+            return value
+        return {key: member for key, member in value.items() if key != "line"}
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = cast(dict[str, Any], handler(self))
+        if "line" not in self.model_fields_set:
+            result.pop("line", None)
+        return result
 
 
 class KeyOwnedByFileProblem(BaseModel):
@@ -98,6 +124,31 @@ class KeyLockedProblem(BaseModel):
 class InvalidConfigurationProblem(BaseModel):
     type: Literal["urn:proofline:api:v2:invalid_configuration"]
     errors: list[ConfigurationViolation]
+    notices: list[ConfigurationViolation] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _optional_notices(cls, value: object) -> object:
+        if not isinstance(value, dict) or "notices" not in value:
+            return value
+        body = dict(value)
+        notices = body.pop("notices")
+        if isinstance(notices, list):
+            body["notices"] = [
+                notice
+                for notice in notices
+                if isinstance(notice, dict)
+                and isinstance(notice.get("key"), str)
+                and isinstance(notice.get("reason"), str)
+            ]
+        return body
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = cast(dict[str, Any], handler(self))
+        if "notices" not in self.model_fields_set:
+            result.pop("notices", None)
+        return result
 
 
 class ApprovalRequiredProblem(BaseModel):
@@ -119,6 +170,9 @@ CONFIGURATION_PROBLEMS: dict[str, type[ConfigurationProblem]] = {
 
 DEADLINE: ContextVar[float | None] = ContextVar("proofline_request_deadline", default=None)
 RETRY_READS: ContextVar[bool] = ContextVar("proofline_retry_reads", default=True)
+# Values a call sends that server problem text must never carry back. A context
+# variable scopes them to one call, also among concurrent tasks on one client.
+REDACTIONS: ContextVar[tuple[str, ...]] = ContextVar("proofline_redactions", default=())
 T = TypeVar("T")
 
 
@@ -319,14 +373,54 @@ def retry_delay(value: str | None, attempt: int) -> float | None:
     return delay if math.isfinite(delay) and delay <= 60 else None
 
 
-def redacted(value: object, raw: str) -> object:
+def redacted(value: object, *raw: str) -> object:
+    forms = sorted({form for form in raw if form}, key=len, reverse=True)
+    if not forms:
+        return value
+    # One pass with the longest form first, so no form matches inside another
+    # form's replacement or leaves the tail of a longer form behind.
+    return _redacted(value, re.compile("|".join(map(re.escape, forms))))
+
+
+def _redacted(value: object, pattern: re.Pattern[str]) -> object:
     if isinstance(value, str):
-        return value.replace(raw, "[redacted]")
+        return pattern.sub("[redacted]", value)
     if isinstance(value, list):
-        return [redacted(item, raw) for item in value]
+        return [_redacted(item, pattern) for item in value]
     if isinstance(value, dict):
-        return {key: redacted(item, raw) for key, item in value.items()}
+        return {key: _redacted(item, pattern) for key, item in value.items()}
     return value
+
+
+@contextmanager
+def redacting(secret: SecretStr | None) -> Iterator[None]:
+    """Redact a sent value from problems in this context: as sent, JSON-escaped and as repr.
+
+    None redacts nothing more, for a value the SDK could not read as text.
+    """
+    if secret is None:
+        yield
+        return
+    value = secret.get_secret_value()
+    forms = (
+        value,
+        json.dumps(value)[1:-1],
+        json.dumps(value, ensure_ascii=False)[1:-1],
+        repr(value)[1:-1],
+    )
+    marker = REDACTIONS.set((*REDACTIONS.get(), *forms))
+    try:
+        yield
+    finally:
+        REDACTIONS.reset(marker)
+
+
+def detached(error: ProoflineError) -> ProoflineError:
+    """Drop the chained exceptions and frames that can still hold a request body."""
+    error.__cause__ = None
+    error.__context__ = None
+    error.__suppress_context__ = False
+    return error.with_traceback(None)
 
 
 def environment(value: object) -> bool:
@@ -374,7 +468,7 @@ def problem(response: httpx2.Response, token: SecretStr) -> ProoflineError:
             "about:blank",
             "Proofline returned an HTTP error without a problem document.",
         )
-    body = cast(dict[str, Any], redacted(body, token.get_secret_value()))
+    body = cast(dict[str, Any], redacted(body, token.get_secret_value(), *REDACTIONS.get()))
     kind = body["type"] if isinstance(body.get("type"), str) else "about:blank"
     title = body["title"] if isinstance(body.get("title"), str) else None
     code = body["code"] if isinstance(body.get("code"), str) else None

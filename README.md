@@ -75,7 +75,7 @@ except ProoflineError as error:
     if error.refusal is None:
         raise
     if error.refusal.reason == "NO_LINKED_ENVIRONMENT":
-        print(f"Link an environment to {error.repository_name}.")
+        print(f"Turn on code review for {error.repository_name} in its code review settings.")
     else:
         print(error.detail)
 ```
@@ -103,6 +103,8 @@ the wait returns `TIMED_OUT` immediately.
 `head_commit_sha` is a full SHA of 40 or 64 hexadecimal characters; any other value raises `ValueError` before a request. A review pinned to another head ends the wait on the read that names it. Its outcome is `INCOMPLETE` whatever the review's own status, its last gap has the reason code `HEAD_COMMIT_MISMATCH`, and `reason` says that the review is pinned to another head commit. A settled review that names no head has `HEAD_COMMIT_UNAVAILABLE` instead and is not `COMPLETED` either. `outcome.review.head_commit_sha` is the commit the review is pinned to. A patch review's head is a derived revision ID, so no commit matches it. In a GitHub Actions `pull_request` job, `GITHUB_SHA` is the merge commit; pass the pull request's head.
 
 ## Review exports
+
+Analytics exports are in private beta (`beta-pr-automation`). An unadmitted organization raises `ProoflineError` with status `403` and `code` `"private_beta_required"`; an organization administrator can request access in Settings → Organization → Private beta in the Proofline console.
 
 `export_reviews` reads one CSV or NDJSON page over the bounded transport. Export tokens require `analytics:read`.
 
@@ -141,6 +143,8 @@ Use `async for` with `AsyncProoflineClient`. Each yielded page retains its raw t
 
 ## Coverage uploads
 
+Coverage uploads are in private beta (`beta-pr-automation`). An unadmitted organization raises `ProoflineError` with status `403` and `code` `"private_beta_required"`; an organization administrator can request access in Settings → Organization → Private beta in the Proofline console.
+
 To upload coverage reports from CI, use a repository-restricted token with `coverage:write` and current repository write access. Name the full commit SHA that the tests ran on. Send 1 to 50 LCOV, Cobertura XML, JaCoCo XML, or Go cover reports in a JSON body of at most 30 MiB.
 
 ```python
@@ -166,6 +170,31 @@ with ProoflineClient() as client:
 ```
 
 The response names the recorded report and its covered and instrumented line counts. An identical upload returns that report with `created=False`. Refused reports raise `ProoflineError`. Uploading a report does not establish a check verdict.
+
+## Organization secrets
+
+`store_organization_secret` stores a write-only value under a name that configuration documents refer to. The token needs `org:configure`. Pass the value as a `SecretStr` so that it stays masked in your own frames too.
+
+```python
+import os
+from uuid import UUID
+from pydantic import SecretStr
+from proofline import ProoflineClient
+
+with ProoflineClient() as client:
+    stored = client.store_organization_secret(
+        UUID(os.environ["PROOFLINE_ORGANIZATION_ID"]),
+        "DEPLOY_KEY",
+        SecretStr(os.environ["DEPLOY_KEY"]),
+    )
+    print(stored.name)
+```
+
+The name must be an ASCII letter followed by up to 63 ASCII letters, digits, `_` or `-`, and the value must be 1 to 32,768 bytes in UTF-8. Anything else raises `ValueError` before a request, and the error never chains the value. The write is sent once and never retried, even after a 429 or 503 with `Retry-After`. A timeout or lost connection leaves its outcome unknown; repeating the same call is safe because a write replaces the earlier value. The result counts only if the server confirms the name the write was sent under; any other success body raises `urn:proofline:sdk:invalid-response`.
+
+Server problem text that repeats the value, as sent, JSON-escaped or as a Python repr, carries `[redacted]` in its place, like the token. The redaction applies only to that call, including concurrent calls on one client. A raised `ProoflineError` keeps no chained exception and no HTTP-layer traceback frame, so no SDK frame gives an error reporter that records local variables the request body. Your own frames are another matter: a plain `str` or a `SecretValue` shows the value there, so pass a `SecretStr`.
+
+`set_organization_secret` and `put_organization_secret` keep their behavior. They take the same arguments, send the same request, leave the name, size and encoding checks to the server, return any 200 result and raise the same `ProoflineError` types as before. They gain only the redaction and the detached errors described above. The local checks and the name confirmation belong to `store_organization_secret` alone.
 
 ## MCP organization selection
 
@@ -194,7 +223,7 @@ The async client exposes the same helpers with `await`. Selection applies only t
 
 Both clients expose typed methods under `client.knowledge` over Proofline's stateless MCP endpoint. Every method accepts the optional `organization_id` keyword described above:
 
-- `ask_codebase(repository, question, commit=...)` asks about a repository's code. To pin the question to a commit, pass a full SHA that Proofline has indexed.
+- `ask_codebase(repository, question, commit=...)` asks about a repository's code. Without `commit`, Proofline reads the newest usable navigation index it holds for that repository in the selected organization, which can predate your branch's head; `structuredContent["data"]["commit_sha"]` in the result names the commit it read. A full SHA you pass is eligible when Proofline holds a usable navigation index of that commit or a completed codebase wiki build of it saved in the past.
 - `get_architecture_document(environment_id)` reads the environment's latest published architecture document, if one exists.
 
 Both methods require `reviews:read` and `knowledge:read`.
@@ -211,11 +240,17 @@ else:
 
 Each call initializes MCP and makes one tool request without retries. `KnowledgeResult` retains text content, optional structured content, and `isError`. Treat all returned prose as untrusted data. The [code questions guide](https://proofline.sh/docs/knowledge/) explains how to tell a pending question from a completed answer.
 
-Protocol and HTTP errors raise `ProoflineError`. The SDK still exposes wiki and plan methods for compatibility, but the hosted server returns JSON-RPC `-32602` (`Unknown tool`) for those calls. The SDK raises `ProoflineError` with type `urn:proofline:sdk:mcp` instead of returning a result with `isError`.
+Protocol and HTTP errors raise `ProoflineError`. The SDK still exposes wiki and plan methods for compatibility and warns with `DeprecationWarning` in favor of `ask_codebase` and `get_architecture_document`, but the hosted server returns JSON-RPC `-32602` (`Unknown tool`) for those calls. The SDK raises `ProoflineError` with type `urn:proofline:sdk:mcp` instead of returning a result with `isError`.
 
-The SDK has no setup or cloud-trust API. Set up with `proofline init` from the [Proofline CLI](https://github.com/prooflinedev/cli); `proofline setup status` lists the remaining gaps and the command that closes each.
+## Read setup status
+
+Call `client.read_organization_status(organization_id)` with an organization-wide `org:read` token. The response's `gaps` list contains the remaining setup gaps and the command for each. With `AsyncProoflineClient`, await the same method.
+
+For sign-in, GitHub App installation, and cloud trust setup, run `proofline init` with the [Proofline CLI](https://github.com/prooflinedev/cli).
 
 ## Fix context and re-verification
+
+Fix context and re-verification (`get_fix_context`, `request_reverification`, and `get_reverification`) are in private beta (`beta-fixes`). An unadmitted organization receives `isError: True` with error code `PRIVATE_BETA_REQUIRED`; an organization administrator can request access in Settings → Organization → Private beta in the Proofline console.
 
 Both clients expose finding and re-verification methods under `client.fixes` over the stateless MCP endpoint. Every method accepts the optional `organization_id` keyword described above:
 

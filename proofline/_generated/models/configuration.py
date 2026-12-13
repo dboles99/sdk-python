@@ -26,9 +26,23 @@ class Configuration:
              write; a read without `explain` also returns it as the `ETag`.
         explain (Any | Unset): With `explain=true`: each setting's effective value and its source. A
              source names a layer, revision and author, or a file, commit and line.
+             `lock_owner` is present when a layer locks the key, and `file_owner`
+             when the repository's pinned file owns it; each has the shape of a
+             source, and may differ from the source the value comes from.
+             `member_sources` maps JSON Pointers relative to the setting, in
+             lexicographic order, to the source of each member whose source differs
+             from its nearest enclosing value; a member it omits has the nearest
+             reported source, starting with the setting's `source`.
+             A setting whose members are recorded one by one lists every recorded
+             member, even when its source equals the setting's: each
+             `document_pins` and `scheduled_reviews` entry, and each declared
+             `outside_environment_paths` prefix.
              An inherited task model names the immediate fallback task in `inherited_from`.
              Recorded document provenance includes `author_display_name` (falling
              back to the author's login) and the RFC 3339 `written_at` timestamp.
+             `redacted` is present and `true` when the setting is protected and its
+             whole value is masked as `[redacted]`; such an entry has no
+             `member_sources`. Other entries omit `redacted`.
         model_key_status (ModelKeyStatus | None | Unset): With an explained organization read and model settings access,
             key presence
              for the effective proof provider.
